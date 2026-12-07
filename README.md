@@ -113,7 +113,7 @@ If you use this method, please cite this GitHub repository [![DOI](https://zenod
 3. Marai GE, Crisco JJ, Laidlaw DH. 2006. [A Kinematics-Based Method For Generating Cartilage Maps and Deformations in the Multi-Articulating Wrist Joint From CT Images](https://doi.org/10.1109/IEMBS.2006.259742). In 2006 International Conference of the IEEE Engineering in Medicine and Biology Society, 2079–2082.
 4. Lee ECS, Young NM, Rainbow MJ. 2023. [A comparative approach for characterizing the relationship among morphology, range-of-motion and locomotor behaviour in the primate shoulder](https://doi.org/10.1098/rspb.2023.1446). Proc. Biol. Sci. 290(2009), 20231446.
 
-Please also cite the relevant packages and algorithms:
+Please also cite the relevant Python modules and algorithms:
 
 5. Virtanen P, Gommers R, Oliphant TE, Haberland M, Reddy T, Cournapeau D, Burovski E, Peterson P, Weckesser W, Bright J, et al. 2020. [SciPy 1.0: fundamental algorithms for scientific computing in Python](https://doi.org/10.1038/s41592-019-0686-2). Nat. Methods 17, 261–272.
 6. Harris CR, Millman KJ, van der Walt, SJ, Gommers R, Virtanen P, Cournapeau D, Wieser E, Taylor J, Berg S, Smith NJ, et al. 2020. [Array programming with NumPy](https://doi.org/10.1038/s41586-020-2649-2). Nature 585, 357-362. 
