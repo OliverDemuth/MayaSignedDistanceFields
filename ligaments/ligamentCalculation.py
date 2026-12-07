@@ -379,8 +379,8 @@ def cons_fun(params, args, numPoints, ipProx, ipDist): # ligament points cannot 
 	#   params = array of Y and Z coordinates of ligament points (i.e., params = [(y_0, z_0),(y_1, z_1), ... ,(y_n-1, z_n-1)]). They are, however, flattened into a single array, i.e., [y0, z0, y1, z1, y2, z2, ... , y_n-1, z_n-1], and therefore need to be extracted.
 	#   args = arguments tuple containing rotation matrices, offset, proximal and distal X coordinates, ligament array template and constraints array
 	#   numPoints = number of ligament points
-	#   ipProx = proximal signed distance field of class TricubicSDF
-	#   ipDist = distal signed distance field of class TricubicSDF
+	#   ipProx = proximal signed distance field of class jax.scipy.interpolate.RegularGridInterpolator
+	#   ipDist = distal signed distance field of class jax.scipy.interpolate.RegularGridInterpolator
 	# ======================================== #
 
 	(relRotMat, maxOffset, xProx, xDist, ligArr, cons) = args
@@ -452,7 +452,7 @@ def ligCalc(initial_guess, ligArr, SDF, rotMat, ligTransforms, offset, keyPathPo
 	# Input variables:
 	#	initial_guess = initual guess condition for optimiser
 	#	ligArr = 2D array of ligament point coordinates of shape (N,4)
-	#	SDF = list containing proximal and distal signed distance fields of class TricubicSDF
+	#	SDF = list containing proximal and distal signed distance fields of class jax.scipy.interpolate.RegularGridInterpolator
 	#	rotMat = array with the transformation matrices of the joint and its parent
 	#	ligTransforms = array with transformation matrices representing ligament coordinate systems
 	#	offset = array of euclidean distances from origin to insertion for each ligament
