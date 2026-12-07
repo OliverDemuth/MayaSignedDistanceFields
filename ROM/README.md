@@ -34,6 +34,7 @@ outDir = '/your/file/path/ROM/results'
 ```
 2. Copy the following scripts into the python folder according to the *path* specified in the *ROMmapperWrapper.py* script as above
 ```
+ROMmapper.py
 ROMmapperBatch.py
 ROMmapperWrapper.py
 ```
