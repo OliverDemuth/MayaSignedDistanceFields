@@ -5,7 +5,7 @@
 #   be apported by pressing 'esc' and the already keyed frames will not be lost.
 #
 #   Written by Oliver Demuth
-#   Last updated 02.06.2026 - Oliver Demuth
+#   Last updated 27.10.2026 - Oliver Demuth
 #
 #
 #   Note, for each ligament create a float attribute at 'jointName' and name it 
@@ -35,10 +35,9 @@ gridScale = 1.5                     # Float value for the scale factor of the cu
 ligSubdiv = 20                      # Integer value for the number of ligament segments (e.g., 20, see Marai et al., 2004 for details)
 StartFrame = None                   # Integer value to specify the start frame. If all frames are to be keyed from the beginning (Frame 1) set to standard value: None or 1.
 FrameInterval = None                # Integer value to specify number of frames to be keyed. If all frames are to be keyed set to standard value: None
-maxIter = 100					 	# Integer value specifying the maximum number of iterations for the SLSQP optimiser
+maxIter = 200                       # Integer value specifying the maximum number of iterations for the NLopt optimiser
 keyPathPoints = False               # Boolean to specify whether ligament point positions are to be keyed or not. True = yes, False = no
 debug = 0                           # Debug mode to check if signed distance fields have already been calculated
-
 
 
 #################################################
@@ -49,12 +48,18 @@ debug = 0                           # Debug mode to check if signed distance fie
 # ============= load modules =============
 
 
+import os
+os.environ["JAX_ENABLE_X64"] = "True"  # Crucial flag for SciPy C-library tracking
+
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
 import maya.cmds as cmds
 import numpy as np
-import scipy as sp
+import jax
+import jax.numpy as jnp
 import time
+
+from jax.tree_util import register_pytree_node_class
 
 
 # ========================================
@@ -102,6 +107,16 @@ else:
 # ==== extract joint transformations from keyframes ====
 
 
+# get total number of keyed frames from 'jointName', i.e., max number of frames to be calculated
+
+attributes = ["translateX","translateY","translateZ","rotateX","rotateY","rotateZ"]
+maxFrames = 0
+
+for attr in attributes:
+	attr_node = om.MSelectionList().add(f"{jointName}_{attr}").getDependNode(0)
+	attr_curve = oma.MFnAnimCurve(attr_node)
+	maxFrames = max(maxFrames,attr_curve.numKeys)
+
 # get number of keyframes
 
 if StartFrame is None:
@@ -126,28 +141,30 @@ jInclInv = jDag.inclusiveMatrix().inverse()
 oRelPos = np.array([np.array(orig.inclusiveMatrix() * jExclInv) for orig in oDags]).reshape(len(oDags),4,4)[:,3,:]
 iRelPos = np.array([np.array(ins.inclusiveMatrix()  * jInclInv) for ins  in iDags]).reshape(len(oDags),4,4)[:,3,:]
 
-# get total number of keyed frames from 'jointName', i.e., max number of frames to be calculated
-
-attributes = ["translateX","translateY","translateZ","rotateX","rotateY","rotateZ"]
-maxFrames = 0
-
-for attr in attributes:
-	attr_node = om.MSelectionList().add(f"{jointName}_{attr}").getDependNode(0)
-	attr_curve = oma.MFnAnimCurve(attr_node)
-	maxFrames = max(maxFrames,attr_curve.numKeys)
-
 if FrameInterval and FrameInterval < maxFrames:
 	frames = FrameInterval
 else:
 	frames = maxFrames
 
-inclMat = np.empty((frames, 16), dtype=np.float64)
-exclMat = np.empty((frames, 16), dtype=np.float64)
+inclMat = np.empty((frames, 16), dtype = np.float64)
+exclMat = np.empty((frames, 16), dtype = np.float64)
 
-# cycle through frames and calculate matrix transformations
+# get plugs
 
-j_incl_plug = om.MFnDependencyNode(jNode).findPlug('worldMatrix', False).elementByPhysicalIndex(0)
-j_excl_plug = om.MFnDependencyNode(jNode).findPlug('parentMatrix', False).elementByPhysicalIndex(0)
+j_incl_plug = om.MFnDependencyNode(jNode).findPlug('worldMatrix', False)
+j_excl_plug = om.MFnDependencyNode(jNode).findPlug('parentMatrix', False)
+
+incl_element = j_incl_plug.elementByLogicalIndex(0)
+excl_element = j_excl_plug.elementByLogicalIndex(0)
+
+# check if parent has incoming connections
+
+is_parent_dynamic = excl_element.isConnected
+if not is_parent_dynamic:
+	static_excl_obj = excl_element.asMObject()
+	static_excl_mat = om.MFnMatrixData(static_excl_obj).matrix() if not static_excl_obj.isNull() else om.MMatrix.kIdentity
+	exclMat[:] = static_excl_mat
+
 
 for frame in range(frames):
 
@@ -157,18 +174,20 @@ for frame in range(frames):
 
 	# get joint transformation matrices
 
-	inclMat[frame,:] = om.MFnMatrixData(j_incl_plug.asMObject(context)).matrix() # extract matrix without updating viewport
+	inclMat[frame,:] = om.MFnMatrixData(incl_element.asMObject(context)).matrix() # extract matrix without updating viewport
 	
 	# check if parent has incoming connections, otherwise use static
 
-	jExclPlug = j_excl_plug.asMObject(context)
+	if is_parent_dynamic:
 
-	# get parent transformation matrices
+		jExclPlug = excl_element.asMObject(context)
 
-	if jExclPlug.isNull(): # check whether parent is stationary or dynamic (has incoming connections)
-		exclMat[frame,:] = om.MFnMatrixData(j_excl_plug.asMObject()).matrix()
-	else:
-		exclMat[frame,:] = om.MFnMatrixData(jExclPlug).matrix()
+		# get parent transformation matrices
+
+		if not jExclPlug.isNull(): # check whether parent is stationary or dynamic (has incoming connections)
+			exclMat[frame,:] = om.MFnMatrixData(jExclPlug).matrix()
+		else:
+			exclMat[frame,:] = static_excl_mat
 
 # reshape arrays into Nx4x4 transformation matrix arrays
 
@@ -178,13 +197,13 @@ transMat[:,1,:,:] = inclMat.reshape(frames,4,4)
 
 # calculate world coordinates of joint and ligament attachments
 
-jPos = transMat[:,1,3,0:3]
-oPos = oRelPos @ transMat[:,0,:,:]
-iPos = iRelPos @ transMat[:,1,:,:]
+jPos = jnp.asarray(transMat[:,1,3,0:3])
+oPos = jnp.asarray(oRelPos @ transMat[:,0,:,:])
+iPos = jnp.asarray(iRelPos @ transMat[:,1,:,:])
 
 # get inverse of both parent and child rotation matrices
 
-invTransMat = np.linalg.inv(transMat)
+invTransMat = jnp.asarray(np.linalg.inv(transMat))
 
 part2 = time.time()
 
@@ -198,8 +217,8 @@ numPoints = ligSubdiv + 1
 
 # define constant x coords
 
-ligArr = np.stack([np.array([0.0,0.0,0.0,1.0])] * numPoints, axis = 0)
-ligArr[:,0] = np.linspace(0.0, 1.0, num = numPoints, endpoint = True) # constant X coordinates
+ligArr = jnp.tile(jnp.array([0.0,0.0,0.0,1.0]), (numPoints,1))
+ligArr = ligArr.at[:,0].set(jnp.linspace(0.0, 1.0, numPoints)) # constant X coordinates
 
 # maximal offset for path constraint
 
@@ -207,13 +226,7 @@ maxOffset = 3 / (ligSubdiv ** 2) # max squared mediolateral offset (i.e., arctan
 
 # define initual guess condition for optimiser
 
-initial_guess = np.zeros(2 * numPoints)
-
-# set bounds
-
-bounds = [(-maxDist, maxDist) for _ in range(2 * numPoints)]
-bounds[0] = bounds[1] = bounds[-2] = bounds[-1] = (0,0)
-bounds = tuple(bounds)
+initial_guess = jnp.zeros(2 * (numPoints - 2))
 
 # get ligament animation curves
 
@@ -273,11 +286,11 @@ for i in range(keyDiff):
 	if cmds.progressWindow(query = True, isCancelled = True):
 		break
 
-	ligRotMats, offsets = getLigTransMat(oPos[i,:], iPos[i,:], jPos[i,:])
+	ligRotMats, offsets = getLigTransMat(oPos[i], iPos[i], jPos[i])
 
 	# calculate the length of each ligament 
 
-	pathLengths, ligPoints, results = ligCalc(initial_guess, ligArr, SDFs[0], SDFs[1], invTransMat[i,:,:,:], ligRotMats, offsets, keyPathPoints, maxOffset, numPoints, bounds, maxIter)
+	pathLengths, ligPoints, results = ligCalc(initial_guess, ligArr, SDFs, invTransMat[i,:,:,:], ligRotMats, offsets, keyPathPoints, maxOffset, numPoints-2, maxIter, maxDist)
 
 	# get time for current frame
 
@@ -288,9 +301,6 @@ for i in range(keyDiff):
 		# key the attributes on the animated joint
 
 		lig_curves[index].addKey(mTime, pathLengths[index]) # append key to ligament curves
-
-		if debug == 1 and results[index].status != 0: # optimisation not successful, print info why not
-			print(ligament, results[index])
 
 		# check if ligament points are to be keyed
 

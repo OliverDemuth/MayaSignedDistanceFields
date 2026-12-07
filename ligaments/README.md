@@ -34,6 +34,7 @@ outDir = '/your/file/path/ligaments/results'
 ```
 2. Copy the following scripts into the python folder according to the *path* specified in the *ligamentCalculationWrapper.py* script as above
 ```
+ligamentCalculation.py
 ligamentCalculationBatch.py
 ligamentCalculationWrapper.py
 ```

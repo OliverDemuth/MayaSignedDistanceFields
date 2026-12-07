@@ -9,7 +9,7 @@
 #	articular surface.
 #
 #	Written by Oliver Demuth
-#	Last updated 23.02.2026 - Oliver Demuth
+#	Last updated 07.12.2026 - Oliver Demuth
 #
 #
 #	IMPORTANT notes:
@@ -25,7 +25,8 @@
 #	    to have the following external modules installed for the mayapy application:
 #
 #		- 'numpy' 	NumPy:		https://numpy.org/about/
-#		- 'scipy' 	SciPy: 		https://scipy.org/about/
+#		- 'jax' 	JAX: 		https://docs.jax.dev/
+#
 #
 #	    For further information regarding them, please check the website(s) referenced 
 #	    above.
@@ -38,25 +39,28 @@
 #################################################
 
 
-jointName = 'myJoint' 				# specify according to the joint centre in the Maya scene (i.e. the name of a locator or joint; e.g. 'myJoint' if following the ROM mapping protocol of Manafzadeh & Padian 2018)
-mesh = 'RLP3_humerus'				# specify according to meshes in the Maya scene (i.e., distal/reference mesh; e.g., humerus)
-artSurfMesh = 'RLP3_glenoid_art_surf_mesh'	# specify according to meshes in the Maya scene (i.e., proximal articular surface mesh; e.g., glenoid articular surface)
-referenceShape = 'RLP3_glenoid_sphere_mesh'	# fitted shape to proximal articular surfaces
+jointName = 'myJoint' 			# specify according to the joint centre in the Maya scene (i.e. the name of a locator or joint; e.g. 'myJoint' if following the ROM mapping protocol of Manafzadeh & Padian 2018)
+mesh = 'dist_mesh'				# specify according to meshes in the Maya scene (i.e., distal/reference mesh; e.g., humerus)
+artSurfMesh = 'prox_art_surf'	# specify according to meshes in the Maya scene (i.e., proximal articular surface mesh; e.g., glenoid articular surface)
+referenceShape = 'sphere'		# fitted shape to proximal articular surfaces
 gridSubdiv = 100				# integer value for the subdivision of the cube (i.e., number of grid points per axis; e.g., 20 will result in a cube grid with 21 x 21 x 21 grid points)
 gridScale = 1 					# scale factor for the cubic grid dimensions
 StartFrame = None 				# Integer value to specify the start frame. If all frames are to be keyed from the beginning (Frame 1) set to standard value: None or 1.
-FrameInterval = None				# Integer value to specify number of frames to be keyed. If all frames are to be keyed set to standard value: None
-debug = 0 					# Integer value to specify whether signed distance field calculations should be skipped (0 = false, 1 = true)
+FrameInterval = None			# Integer value to specify number of frames to be keyed. If all frames are to be keyed set to standard value: None
+debug = 0 						# Integer value to specify whether signed distance field calculations should be skipped (0 = false, 1 = true)
 
 
 # ========== load modules ==========
 
+import os
+
+os.environ["JAX_ENABLE_X64"] = "True"
+os.environ["JAX_PLATFORMS"] = "cpu" 
+
 import maya.api.OpenMaya as om
 import numpy as np
-import scipy as sp
+import jax
 import time
-
-from maya.api.OpenMaya import MPoint
 
 
 #################################################
@@ -72,7 +76,7 @@ def dagObjFromName(name):
 	#	name = string representing object name
 	# ======================================== #
 	
-	sel = MSelectionList()
+	sel = om.MSelectionList()
 	sel.add(name)
 
 	return sel.getDependNode(0), sel.getDagPath(0)
@@ -118,18 +122,18 @@ def relVtcPos(mesh, rotMat):
 
 	vertices = np.array(om.MFnMesh(dag).getPoints(4)) # get world position of all vertices (om.MSpace.kWorld = 4)
 
-	return vertices @ np.linalg.solve(rotMat, np.eye(4)) # calculate new coordinates and return 3D array
+	return vertices @ np.linalg.inv(rotMat) # calculate new coordinates and return 3D array
 
 
 # ========== signed distance field per mesh function ==========
 
-def sigDistMesh(mesh, rotMat, subdivision, scale):
+def sigDistMesh(mesh, rotMat, subdivision, gridScale):
 
 	# Input variables:
-	#	mesh = name of the mesh for which the signed distance field is calculated
-	#	rotMat = transformation matrix of parent (joint) of the mesh
-	#	subdivision = number of elements per axis (e.g., 20 will result in a cube grid with 21 x 21 x 21 grid points)
-	#	scale = scale factor for the cubic grid dimensions
+	#   mesh = name of the mesh for which the signed distance field is calculated
+	#   rotMat = transformation matrix of parent (joint) of the mesh
+	#   subdivision = number of elements per axis (e.g., 20 will result in a cube grid with 21 x 21 x 21 grid points)
+	#   gridScale = scale factor for the cubic grid dimensions
 	# ======================================== #
 
 	# get dag paths
@@ -141,6 +145,25 @@ def sigDistMesh(mesh, rotMat, subdivision, scale):
 	shape = dag.extendToShape()
 	mObj = shape.node()
 
+	# create clean copy of mesh
+
+	fnMesh = om.MFnMesh(shape)
+	tempMesh = om.MFnMeshData().create()
+	fnMesh.copy(mObj,tempMesh)
+	tempFnMesh = om.MFnMesh(tempMesh)
+
+	# get edges
+
+	tempFnMesh.unlockVertexNormals(om.MIntArray())
+	numEdges = tempFnMesh.numEdges
+	edgeIdcs = om.MIntArray(range(numEdges))
+
+	# smooth all edges
+
+	tempFnMesh.setEdgeSmoothings(edgeIdcs, [True] * numEdges)
+	tempFnMesh.cleanupEdgeSmoothing()
+	tempFnMesh.updateSurface()
+
 	# get the meshs transformation matrix
 
 	meshMat = dag.inclusiveMatrix()
@@ -149,19 +172,19 @@ def sigDistMesh(mesh, rotMat, subdivision, scale):
 	# create the intersector
 
 	polyIntersect = om.MMeshIntersector()
-	polyIntersect.create(mObj,meshMat)
-	get_closest_point = polyIntersect.getClosestPoint # extract function from intersector
+	polyIntersect.create(tempMesh, meshMat) # apply intersector on clean copy
+	get_closest_point = polyIntersect.getClosestPoint
 	ptON = om.MPointOnMesh()
 
 	# create 3D grid
 
-	elements = np.linspace(-scale, scale, num = subdivision + 1, endpoint = True, dtype = float)
+	elements = np.linspace(-gridScale, gridScale, num = subdivision + 1, endpoint = True, dtype = np.float64)
 	X, Y, Z = np.meshgrid(elements, elements, elements, indexing = 'ij')
-	points = np.vstack((X.ravel(), Y.ravel(), Z.ravel(), np.ones(X.size))).T 
+	points = np.vstack((X.ravel(), Y.ravel(), Z.ravel(), np.ones(X.size))).T
 
 	# calculate position of vertices relative to cubic grid
 
-	gridWsPos = (points @ rotMat)
+	gridWsPos = points @ rotMat
 	gridWSArr = gridWsPos[:,0:3]
 
 	# go through grid points and calculate signed distance for each of them
@@ -170,11 +193,27 @@ def sigDistMesh(mesh, rotMat, subdivision, scale):
 	N = np.zeros((X.size,3))
 	ptRel = om.MPoint()
 
+	# set up progress bar
+
+	cmds.progressWindow(title = 'Calculating signed distance field...',
+						progress = 1,
+						status = 'Processing point {0} of {1} points'.format(1,X.size),
+						isInterruptable = True,
+						max = X.size)
+
 	for i, gridPoint in enumerate(gridWSArr):
 		ptRel.x, ptRel.y, ptRel.z = gridPoint # extract coordinates from gridPoint and feed into preallocated MPoint
 		ptON = get_closest_point(ptRel) # get point on mesh
 		P[i,:] = ptON.point # point on mesh coordinates in mesh coordinate system
 		N[i,:] = ptON.normal # normal at point on mesh
+
+		# log progress
+
+		cmds.progressWindow(edit = True, progress = i + 1, status = 'Processing point {0} of {1} points'.format(i + 1, X.size))
+
+	# close progress window when done
+
+	cmds.progressWindow(edit = True, endProgress = True)
 
 	# get vectors from gridPoints to their closest points on mesh
 
@@ -182,11 +221,12 @@ def sigDistMesh(mesh, rotMat, subdivision, scale):
 
 	# get length of vectors (distance)
 
-	dist = np.linalg.norm(diff, axis = 1)
+	dist = np.sqrt(np.einsum('ij,ij->i', diff, diff))
+	dist_safe = np.where(dist == 0.0, 1e-8, dist)
 
-	# get the vectors' direction from gridPoints to points on mesh
+	# get the vectors' directions from gridPoints to points on mesh
 
-	normDiff = diff / dist.reshape(-1,1) # direction of point relative to cubic grid
+	normDiff = diff / dist_safe.reshape(-1,1) # direction of point relative to cubic grid
 
 	# calculate dot product between the normal at ptON and vector to check if point is inside or outside of mesh
 
@@ -194,40 +234,18 @@ def sigDistMesh(mesh, rotMat, subdivision, scale):
 
 	# get sign for distance from dot product
 
-	sigDist = dist * np.sign(dot).reshape(subdivision + 1, subdivision + 1, subdivision + 1)
+	signDist = (dist_safe * np.sign(dot)).reshape(subdivision + 1, subdivision + 1, subdivision + 1)
 
 	# convert signed distance array into cubic grid format
 
-	return sp.interpolate.RegularGridInterpolator((elements, elements, elements), sigDist, method = 'cubic', bounds_error = False, fill_value = -1)) # grid will be initialised in its relative coordinate system from [-gridScale,-gridScale,-gridScale] to [gridScale,gridScale,gridScale]
+	return jax.scipy.interpolate.RegularGridInterpolator((elements, elements, elements), signDist, method = 'linear', fill_value = -1.0) # grid will be initialised in its relative coordinate system from scaled [-size,-size,-size] to [size,size,size]
 
 
-# ========== get distances between articular surface and distal mesh ==========
+# ========== just in time compilation of evaluate SDF function ==========
 
-def artDist(jDag, vtxArr, SDF, threshold):
-
-	# Input variables:
-	#	jDag = MDagPath to joint object (represented by e.g., joint or locator in Maya scene)
-	#	vtxArr = 3D array of vertex transformation matrices for fast computation of relative coordinates 
-	#	SDF = signed distance field in form of sp.interpolate.RegularGridInterpolator
-	#	threshold = target distance
-	# ======================================== #
-
-
-	# get rotation matrices
-
-	rotMatProx = np.array(jDag.exclusiveMatrix()).reshape(4,4) # parent rotMat (prox) as numpy 4x4 array
-	rotMatDist = np.array(jDag.inclusiveMatrix().inverse()).reshape(4,4) # child rotMat (dist) as numpy 4x4 array
-
-	# calculate position of vertices relative to cubic grid
-
-	vtcRelArr = vtxArr @ (rotMatProx @ rotMatDist))[:,0:3]
-
-	# calculate distance 
-
-	signDist = SDF(vtcRelArr)
-	signDist = signDist[signDist != -1]
-
-	return signDist, signDist.mean(), (signDist < threshold).mean() # signed distances, average distance and overlap
+@jax.jit
+def eval_SDF(SDF,points):
+	return SDF(points)
 
 
 #################################################
@@ -246,19 +264,29 @@ else:
 
 # get total number of keyed frames from 'jointName'
 
-maxKeys = cmds.keyframe(jointName, attribute = 'rotateX', query = True, keyframeCount = True)
+attributes = ["translateX","translateY","translateZ","rotateX","rotateY","rotateZ"]
+maxFrames = 0
 
-if FrameInterval == None or (minKeys + FrameInterval) > maxKeys:
-    keyframes = maxKeys
-    keyDiff = keyframes - minKeys + 1
-	
+for attr in attributes:
+	attr_node = om.MSelectionList().add(f"{jointName}_{attr}").getDependNode(0)
+	attr_curve = oma.MFnAnimCurve(attr_node)
+	maxFrames = max(maxFrames,attr_curve.numKeys)
+
+# set frame interval to be tested
+
+if FrameInterval is None or (minFrames + FrameInterval) > maxFrames:
+	keyframes = maxFrames
+	keyDiff = keyframes - minFrames + 1
 else:
-    keyframes = minKeys + FrameInterval
-    keyDiff = keyframes - minKeys
-
+	keyframes = minFrames + FrameInterval
+	keyDiff = keyframes - minFrames
 
 if keyDiff <= 0:
 	keyDiff = 1
+
+# get dag path of joint
+
+jDag = dagObjFromName(jointName)[1]
 
 start = time.time()
 
@@ -286,21 +314,20 @@ if not var_exists:
 
 	print('Calculating signed distance field...')
 
-	cmds.currentTime(0)
-	cmds.move(0,0,0, jointName, localSpace=True)
-	cmds.rotate(0,0,0,jointName)
+	oma.MAnimControl.setCurrentTime(om.MTime(0)) # set fast time
 
-	# get rotation matrices of joint
+	# reset transformations
 
-	jDag = dagObjFromName(jointName)[1]
+	eyeMat = om.MTransformationMatrix(om.MMatrix(np.eye(4)))
+	om.MFnTransform(jDag).setTransformation(eyeMat)
 
 	# only need to calculate one signed distance field (dist mesh)
 
-	SDF = sigDistMesh(mesh, np.array(jDag.inclusiveMatrix()).reshape(4,4), gridSubdiv, gridScale)
+	SDF = sigDistMesh(mesh, np.array(jDag.exclusiveMatrix()).reshape(4,4), gridSubdiv, gridSize)
 
 	# calculate relative position of articular surfaces
 
-	vtxArr = relVtcPos(artSurfMesh,np.array(jDag.exclusiveMatrix()).reshape(4,4))
+	vtxArr = relVtcPos(artSurfMesh,np.array(jDag.inclusiveMatrix()).reshape(4,4))
 
 mid = time.time()
 
@@ -311,33 +338,56 @@ else:
 
 print('Calculating articular distances...')
 
-# set current time
-
-cmds.currentTime(minKeys)
+# preallocate variables
 
 threshold = refRad/2
+avgDistArr = np.empty(keyDiff)
+overlapArr = np.empty(keyDiff)
 
-avgDistArr = []
-overlapArr = []
+# get context 
+
+mPlug = om.MFnDependencyNode(jDag.node()).findPlug('dagLocalMatrix', False)
+time_obj = om.MTime(0, 6)
+
+# calculate articular distances across all frames
+
+cmds.progressWindow(title = 'Calculating articular distances...',
+					progress = 1,
+					status = 'Processing frame {0} of {1} frames'.format(1,keyDiff),
+					isInterruptable = True,
+					max = keyDiff)
 
 for i in range(keyDiff):
+	
+	# get relative matrix 
 
-	signedDistances, avgerageDistance, overlap = artDist(jDag, vtxArr, SDF, threshold)
+	time_obj.value = float(minFrames + i)
+	ctx = om.MDGContext(time_obj)
+	mat = np.array(om.MFnMatrixData(mPlug.asMObject(ctx)).matrix(), dtype = np.float64).reshape(4,4)
 
-	avgDistArr.append(avgerageDistance)
-	overlapArr.append(overlap)
+	# get signed distances
 
-	cmds.currentTime(i+1)
+	signDist = eval_SDF(SDF, (vtxArr @ mat)[:,0:3])
+	signDist = signDist[signDist != -1]
+	avgDistArr[i] = signDist.mean()
+	overlapArr[i] = (signDist < threshold).mean()
 
+	# log progress
+
+	cmds.progressWindow(edit = True, progress = minFrames + i + 1, status = 'Processing frame {0} of {1} frames'.format(minFrames + i + 1, keyDiff))
+
+# close progress window when done
+
+cmds.progressWindow(edit = True, endProgress = True)
 end = time.time()
 
 # best fit so far is 1/2 of glenoid sphere radius, which gives an overlap (sensu Bishop et al. 2023) of just approximately 0.5 and is almost equal to average distance for CT scan positions
 # alternative with 2/3 of ellipsoid mean raduis gets close with overlap of 0.46 and difference to average distance of -0.12
 
-print('max average dist: ', max(avgDistArr))
-print('min average dist: ', min(avgDistArr))
-print('overlap: ',sum(overlapArr)/keyDiff)
-print('average dist: ',sum(avgDistArr)/keyDiff)
+print('max average dist: ', avgDistArr.max())
+print('min average dist: ', avgDistArr.min())
+print('overlap: ', overlapArr.mean())
+print('average dist: ',avgDistArr.mean())
 print('threshold: ', threshold)
 print('reference shape radius : ',meanRad(referenceShape))
 

@@ -7,7 +7,7 @@
 #   accross the SDFs to calculate the ligaments' lengths.
 #
 #   Written by Oliver Demuth and Vittorio la Barbera
-#   Last updated 29.05.2026 - Oliver Demuth
+#   Last updated 20.11.2026 - Oliver Demuth
 #
 #   SYNOPSIS:
 #
@@ -24,7 +24,7 @@
 #       RETURN params:
 #           list    pathLengths:    Return value is a list with the path lengths for all ligaments designated as custom attributes in the 'jointName'
 #           list    pathPoints:     Return value is a list of lists with the 3D coordinates of the path points in world space for all ligaments designated as custom attributes in the 'jointName'
-#           list    results:        Return value is a list of objects of the scipy.optimize.OptimizeResult class. They represent the outputs of the scipy.optimize.minimize() function
+#           list    results:        Return value is a list of objects of the custom res class, similar to the previous scipy.optimize.OptimizeResult class
 #
 #
 #   IMPORTANT notes:
@@ -43,30 +43,47 @@
 #   (3) This script requires several modules for Python, see README file. Make sure to
 #       have the following external modules installed for the mayapy application:
 #
-#           - 'numpy'   NumPy:          https://numpy.org/about/
-#           - 'scipy'   SciPy:          https://scipy.org/about/
+#			- 'numpy'	NumPy:			https://numpy.org/about/
+#			- 'scipy'	SciPy:			https://scipy.org/about/
+#			- 'jax'		JAX:			https://docs.jax.dev/
+#			- 'nlopt'	NLopt:			https://nlopt.readthedocs.io/
 #
 #       For further information regarding them, please check the website(s) referenced 
 #       above.
 
 
+# ==== set environment options ==== 
+
+import os
+
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
+os.environ["NUMEXPR_NUM_THREADS"] = "1"
+os.environ["JAX_ENABLE_X64"] = "True"
+os.environ["JAX_PLATFORMS"] = "cpu" 
+
+
 # ========== load modules ==========
 
-import numpy as np
-import scipy as sp
-import maya.cmds as cmds
 import maya.api.OpenMaya as om
 import maya.api.OpenMayaAnim as oma
+import maya.cmds as cmds
+import numpy as np
+import nlopt
+import jax
+import jax.numpy as jnp
+from jax.tree_util import register_pytree_node_class
 
 
 ################################################
 # ========== Maya specific functions ========= #
 ################################################
 
-
 # ========== signed distance field per joint function ==========
 
-def sigDistField(jointName, meshes, subdivision, gridScale):
+def sigDistField(jointName, meshes, subdivision, gridScale, cached = None):
 
 	# Input variables:
 	#   jointName = name of joint centre (represented by object in Maya scene; e.g. joint or locator)
@@ -102,32 +119,44 @@ def sigDistField(jointName, meshes, subdivision, gridScale):
 		iDags.append(iDag)
 
 		# get distances from origin and insertion to joint centre
-				
+
 		distArr.append((jPos - oPos).length()) # Euclidean distance from origin to joint centre (i.e., scale factor for grid point positions)
 		distArr.append((jPos - iPos).length()) # Euclidean distance from insertion to joint centre (i.e., scale factor for grid point positions)
 
 	maxDist = max(distArr) * gridScale # maximal distance from joint centre to ligament attachment
 
+	# cycle through all meshes
+
+	if len(meshes) != 2:
+		error('Please specify exactly TWO meshes (proximal, distal).')
+
 	# get rotation matrices
 
 	rotMat = np.array([jDag.exclusiveMatrix(), jDag.inclusiveMatrix()]).reshape(2, 4, 4)
 
-	# cycle through all meshes
-
-	if len(meshes) > 2:
-		error('Too many meshes in array. Please specify only the distal and proximal bone mesh in the mesh array.')
-	elif len(meshes) < 2:
-		error('Too few meshes specified. Please specify TWO meshes in the mesh array.')
-	
 	SDFs = []
-	for i, mesh in enumerate(meshes):
-		meshSigDist, elements = sigDistMesh(mesh, rotMat[i], subdivision, maxDist) # get signed distance field for each mesh
-		
-		# initialise sp.interpolate.RegularGridInterpolator with signed distance data on default cubic grid
+	meshDistArr = []
 
-		SDFs.append(sp.interpolate.RegularGridInterpolator((elements, elements, elements), meshSigDist, method = 'cubic', bounds_error = False, fill_value = -1)) # grid will be initialised in its relative coordinate system from scaled [-size,-size,-size] to [size,size,size]
-	
-	return SDFs, ligAttributes, oDags, iDags, maxDist
+	if cached is not None:
+
+		for SDF in cached:
+
+			meshSigDist = np.load(SDF)
+			elements = np.linspace(-maxDist, maxDist, num = subdivision + 1, endpoint = True, dtype = float)
+
+			# initialise jax.scipy.interpolate.RegularGridInterpolator with signed distance data on default cubic grid
+
+			SDFs.append(jax.scipy.interpolate.RegularGridInterpolator((elements, elements, elements), meshSigDist, method = 'linear', fill_value = -1.0)) # grid will be initialised in its relative coordinate system from scaled [-size,-size,-size] to [size,size,size]
+	else:
+		for i, mesh in enumerate(meshes):
+			meshSigDist, elements = sigDistMesh(mesh, rotMat[i], subdivision, maxDist) # get signed distance field for each mesh
+
+			# initialise jax.scipy.interpolate.RegularGridInterpolator with signed distance data on default cubic grid
+
+			SDFs.append(jax.scipy.interpolate.RegularGridInterpolator((elements, elements, elements), meshSigDist, method = 'linear', fill_value = -1.0)) # grid will be initialised in its relative coordinate system from scaled [-size,-size,-size] to [size,size,size]
+			meshDistArr.append(meshSigDist)
+
+	return SDFs, ligAttributes, oDags, iDags, maxDist, meshDistArr
 
 
 # ========== signed distance field per mesh function ==========
@@ -150,6 +179,25 @@ def sigDistMesh(mesh, rotMat, subdivision, gridScale):
 	shape = dag.extendToShape()
 	mObj = shape.node()
 
+	# create clean copy of mesh
+
+	fnMesh = om.MFnMesh(shape)
+	tempMesh = om.MFnMeshData().create()
+	fnMesh.copy(mObj,tempMesh)
+	tempFnMesh = om.MFnMesh(tempMesh)
+
+	# get edges
+
+	tempFnMesh.unlockVertexNormals(om.MIntArray())
+	numEdges = tempFnMesh.numEdges
+	edgeIdcs = om.MIntArray(range(numEdges))
+
+	# smooth all edges
+
+	tempFnMesh.setEdgeSmoothings(edgeIdcs, [True] * numEdges)
+	tempFnMesh.cleanupEdgeSmoothing()
+	tempFnMesh.updateSurface()
+
 	# get the meshs transformation matrix
 
 	meshMat = dag.inclusiveMatrix()
@@ -158,15 +206,15 @@ def sigDistMesh(mesh, rotMat, subdivision, gridScale):
 	# create the intersector
 
 	polyIntersect = om.MMeshIntersector()
-	polyIntersect.create(mObj,meshMat)
+	polyIntersect.create(tempMesh, meshMat) # apply intersector on clean copy
 	get_closest_point = polyIntersect.getClosestPoint
 	ptON = om.MPointOnMesh()
 
 	# create 3D grid
 
 	elements = np.linspace(-gridScale, gridScale, num = subdivision + 1, endpoint = True, dtype = float)
-	X, Y, Z = np.meshgrid(elements, elements, elements, indexing = 'ij')
-	points = np.vstack((X.ravel(), Y.ravel(), Z.ravel(), np.ones(X.size))).T 
+	X, Y, Z = np.meshgrid(elements, elements, elements, indexing='ij')
+	points = np.vstack((X.ravel(), Y.ravel(), Z.ravel(), np.ones(X.size))).T
 
 	# calculate position of vertices relative to cubic grid
 
@@ -180,10 +228,10 @@ def sigDistMesh(mesh, rotMat, subdivision, gridScale):
 	ptRel = om.MPoint()
 
 	for i, gridPoint in enumerate(gridWSArr):
-		ptRel.x, ptRel.y, ptRel.z = gridPoint # extract coordinates from gridPoint and feed into preallocated MPoint
-		ptON = get_closest_point(ptRel) # get point on mesh
-		P[i,:] = ptON.point # point on mesh coordinates in mesh coordinate system
-		N[i,:] = ptON.normal # normal at point on mesh
+		ptRel.x, ptRel.y, ptRel.z = gridPoint	# extract coordinates from gridPoint and feed into preallocated MPoint
+		ptON = get_closest_point(ptRel)			# get point on mesh
+		P[i,:] = ptON.point 					# point on mesh coordinates in mesh coordinate system
+		N[i,:] = ptON.normal 					# normal at point on mesh
 
 	# get vectors from gridPoints to their closest points on mesh
 
@@ -191,11 +239,12 @@ def sigDistMesh(mesh, rotMat, subdivision, gridScale):
 
 	# get length of vectors (distance)
 
-	dist = np.linalg.norm(diff, axis = 1)
+	dist = np.sqrt(np.einsum('ij,ij->i', diff, diff))
+	dist_safe = np.where(dist == 0.0, 1e-8, dist)
 
 	# get the vector directions from gridPoints to points on mesh
 
-	normDiff = diff / dist.reshape(-1,1) # direction of point relative to cubic grid
+	normDiff = diff / dist_safe.reshape(-1,1) # direction of point relative to cubic grid
 
 	# calculate dot product between the normal at ptON and vector to check if point is inside or outside of mesh
 
@@ -203,65 +252,52 @@ def sigDistMesh(mesh, rotMat, subdivision, gridScale):
 
 	# get sign for distance from dot product
 
-	signDist = dist * np.sign(dot)
+	signDist = dist_safe * np.sign(dot)
 
 	return signDist.reshape(subdivision + 1, subdivision + 1, subdivision + 1), elements # convert signed distance array into cubic grid format
 
 
 # ========== get ligament transformation matrix function ==========
 
+@jax.jit
 def getLigTransMat(oPos, iPos, jPos):
 
 	# Input variables:
-	#   oPos = origin position in global coordiate system in the form np.array([x, y, z, 1.0])
-	#   iPos = insertion position in global coordiate system in the form np.array([x, y, z, 1.0])
-	#   jPos = joint centre position in global coordiate system in the form np.array([x, y, z, 1.0])
+	#   oPos = origin position in global coordiate system in the form jnp.array([x, y, z, 1.0])
+	#   iPos = insertion position in global coordiate system in the form jnp.array([x, y, z, 1.0])
+	#   jPos = joint centre position in global coordiate system in the form jnp.array([x, y, z, 1.0])
 	# ======================================== #
-	
-	# get array dimensions and extract xyz columns
 
-	if oPos.ndim == 1:
-		o_xyz = oPos[0:3] # shape (3,)
-	else:
-		o_xyz = oPos[:,0:3] # shape (N,3)
+	# strip homogeneous coordinate and ensure 2D
 
-	if iPos.ndim == 1:
-		i_xyz = iPos[0:3] # shape (3,)
-	else:
-		i_xyz = iPos[:,0:3] # shape (N,3)
-
-	j_xyz = jPos[0:3] # shape (3,)
+	o = jnp.atleast_2d(oPos[:,0:3]) # (L,3)
+	i = jnp.atleast_2d(iPos[:,0:3]) # (L,3)
+	j = jPos[0:3]                   # (3,)
+	j = j[None,:]                   # (1,3) broadcast to (L,3)
 
 	# get axes directions
 
-	x = i_xyz - o_xyz
-	offset = np.linalg.norm(x, axis = 1, keepdims = True) # normalised
-	x = x / offset # normalized
+	x = i - o
+	offset = jnp.linalg.norm(x, axis = 1, keepdims = True)   # (L,1)
+	x = x / offset
 
-	v = j_xyz - o_xyz
-	z = np.cross(v, x)
-	z = z / np.linalg.norm(z, axis = 1, keepdims = True) # normalised
+	v = j - o
+	z = jnp.cross(v, x)
+	z = z / jnp.linalg.norm(z, axis = 1, keepdims = True)
 
-	y = np.cross(z, x)
-	y = y / np.linalg.norm(y, axis = 1, keepdims = True) # normalised
+	y = jnp.cross(z, x)
+	y = y / jnp.linalg.norm(y, axis = 1, keepdims = True)
 
 	# assemble transformation matrices
 
-	transMat = np.stack([np.eye(4)] * x.shape[0], axis = 0)
-	transMat[:,0,0:3] = x * offset # scale by offset
-	transMat[:,1,0:3] = y * offset # scale by offset
-	transMat[:,2,0:3] = z * offset # scale by offset
-	transMat[:,3,0:3] = o_xyz
+	trans = jnp.zeros((x.shape[0], 4, 4)) # 3D array of zeros
+	trans = trans.at[:,0,0:3].set(x * offset)
+	trans = trans.at[:,1,0:3].set(y * offset)
+	trans = trans.at[:,2,0:3].set(z * offset)
+	trans = trans.at[:,3,0:3].set(o)
+	trans = trans.at[:,3,3].set(1) # set bottom right corner of all matrices to 1
 
-	# remove unnecessary dimensions
-
-	offset = offset.flatten()
-
-	if offset.size == 1:
-		transMat = transMat[0]
-		offset = offset[0]
-
-	return transMat, offset
+	return trans, offset.squeeze(-1)
 
 
 # ========== get coordinates in world space function ==========
@@ -324,61 +360,254 @@ def getAnimCurve(name, attribute):
 	return animCurve # return newly created animation curve
 
 
+# ========== evaluate SDFs for cost and constraint functions ==========
+
+@jax.jit
+def eval_SDF(SDF, points):
+	return SDF(points)
+
+
 ################################################
 # ============ optimiser functions =========== #
 ################################################
 
+# ========== combined signed distance field and path constraint function ==========
+
+def cons_fun(params, args, numPoints, ipProx, ipDist): # ligament points cannot impinge bones
+
+	# Input variables:
+	#   params = array of Y and Z coordinates of ligament points (i.e., params = [(y_0, z_0),(y_1, z_1), ... ,(y_n-1, z_n-1)]). They are, however, flattened into a single array, i.e., [y0, z0, y1, z1, y2, z2, ... , y_n-1, z_n-1], and therefore need to be extracted.
+	#   args = arguments tuple containing rotation matrices, offset, proximal and distal X coordinates, ligament array template and constraints array
+	#   numPoints = number of ligament points
+	#   ipProx = proximal signed distance field of class jax.scipy.interpolate.RegularGridInterpolator
+	#   ipDist = distal signed distance field of class jax.scipy.interpolate.RegularGridInterpolator
+	# ======================================== #
+
+	(relRotMat, maxOffset, xProx, xDist, ligArr, cons) = args
+
+	# extract y and z coordinates for matrix multiplications
+
+	yz = params.reshape(numPoints, 2) # y = params[0::2], z = params[1::2]
+	
+	# get relative coordinates for SDF constraints (prox + dist) 
+
+	relPosProx = xProx + yz @ relRotMat[0][1:3,0:3]
+	relPosDist = xDist + yz @ relRotMat[1][1:3,0:3]
+
+	# if any of the ligament points are inside a mesh they will be negative and thus violate the constraint
+
+	cons_prox = eval_SDF(ipProx, relPosProx) # calculae proximal signed distances
+	cons_dist = eval_SDF(ipDist, relPosDist) # calculae distal signed distances
+
+	# path constraints
+
+	pts = ligArr.at[1:-1,1:3].set(yz)
+	diff = (pts[1:] - pts[:-1])[:,1:3] # calculate mediolatral offset between subsequent points
+	cons_path = maxOffset - jnp.sum(diff * diff, axis = 1) # squared mediolateral offset can be maximally 3 times the squared distance between path segment along X-axis (i.e., arctan(offset/dist) ≤ 60° as tan(60°) = sqrt(3))
+
+	# assemble constraint output
+
+	cons = cons.at[:numPoints].set(cons_prox)			 # proximal SDF constraint
+	cons = cons.at[numPoints:2*numPoints].set(cons_dist) # distal SDF constraint
+	cons = cons.at[2*numPoints:].set(cons_path)			 # path (smoothness) constraint
+
+	return cons # if any of the ligament points are inside a mesh they will be negative and thus violate the constraint
+
+
+# ========== cost function for optimisation ==========
+
+def cost_fun(params, args, numPoints): # minimise path length
+
+	# Input variables:
+	#   params = array of Y and Z coordinates of ligament points (i.e., params = [(y_0, z_0),(y_1, z_1), ... ,(y_n-1, z_n-1)]). They are, however, flattened into a single array, i.e., [y0, z0, y1, z1, y2, z2, ... , y_n-1, z_n-1], and therefore need to be extracted.
+	#   args = arguments tuple containing rotation matrices, offset, proximal and distal X coordinates, ligament array template and constraints array
+	#   numPoints = number of ligament points
+	# ======================================== #
+
+	(_, _, _, _, ligArr, _) = args
+
+	# construct new array for cost function
+
+	yz = params.reshape(numPoints, 2)
+	pts = ligArr.at[1:-1,1:3].set(yz)
+
+	# difference between consecutive xyz points
+
+	diff = pts[1:] - pts[:-1]
+
+	return (diff * diff).sum() # squared length of ligament from origin to insertion
+
+
+# ========== precompile JAX functions ==========
+
+cost_vg_jit = jax.jit(jax.value_and_grad(cost_fun, argnums = 0), static_argnums = 2)
+cons_jit = jax.jit(cons_fun, static_argnums = 2)
+jac_jit = jax.jit(jax.jacobian(cons_fun, argnums = 0), static_argnums = 2)
+
 
 # ========== ligament length calculation function ==========
 
-def ligCalc(initial_guess, ligArr, ipProx, ipDist, rotMat, ligTransforms, offset, keyPathPoints, maxOffset, numPoints, bounds, maxIter):
+def ligCalc(initial_guess, ligArr, SDF, rotMat, ligTransforms, offset, keyPathPoints, maxOffset, numPoints, maxIter, maxDist):
 
 	# Input variables:
-	#   initial_guess = initual guess condition for optimiser
-	#   ligArr = 2D array of ligament point coordinates of shape (N,4)
-	#   ipProx = proximal signed distance field in form of scipy.interpolate.RegularGridInterpolator
-	#   ipDist = distal signed distance field in form of scipy.interpolate.RegularGridInterpolator
-	#   rotMat = array with the transformation matrices of the joint and its parent
-	#   ligTransforms = array with transformation matrices representing ligament coordinate systems
-	#   offset = array of euclidean distances from origin to insertion for each ligament
-	#   keyPathPoints = boolean to specify whether ligament point positions are to be keyed or not. True = yes, False = no
-	#   maxOffset = squared maximum mediolateral offset for path constraint function
-	#   numPoints = number of ligament points
-	#   bounds = bounds for optimisation
-	#	maxIter = Integer value specifying the maximum number of iterations for the SLSQP optimiser
+	#	initial_guess = initual guess condition for optimiser
+	#	ligArr = 2D array of ligament point coordinates of shape (N,4)
+	#	SDF = list containing proximal and distal signed distance fields of class jax.scipy.interpolate.RegularGridInterpolator
+	#	rotMat = array with the transformation matrices of the joint and its parent
+	#	ligTransforms = array with transformation matrices representing ligament coordinate systems
+	#	offset = array of euclidean distances from origin to insertion for each ligament
+	#	keyPathPoints = boolean to specify whether ligament point positions are to be keyed or not. True = yes, False = no
+	#	maxOffset = squared maximum mediolateral offset for path constraint function
+	#	numPoints = number of ligament points
+	#	maxIter = integer value specifying the maximum number of iterations for the optimiser
+	#	maxDist = float value of maximum cubic grid dimensions
 	# ======================================== #
 
 	# preallocate variables
 
-	numLigs = len(ligTransforms)
-
+	numLigs = ligTransforms.shape[0]
+	consArr = jnp.zeros((3 * numPoints + 1))
+	n_constraints = consArr.shape[0]
+	
 	results = []
-	ligLengths = np.zeros(numLigs)
-	ligPoints = np.zeros((numLigs, numPoints, 3)) if keyPathPoints else None
-	ligArrCopies = np.repeat(ligArr[np.newaxis,:,:], numLigs, axis = 0) # copy initial array and only modify the copies
+	ligLengths = np.empty(numLigs)
+	ligPoints = np.empty((numLigs, numPoints + 2, 3)) if keyPathPoints else None
 
-	# get ligament specific transformation matrices to cubic grid
+	relRotMats = ligTransforms[:,None,:,:] @ rotMat[None,:,:,:]
+	xCoords = ligArr[:,0]
+
+	# define ligament length optimiser function (per ligament)
+
+	def solve(initial_guess, args, numPoints, ipProx, ipDist):
+
+		# extract arguments
+
+		(relRotMat, maxOffset, xProx, xDist, ligArr_copy, cons) = args
+
+		# define primary solver
+
+		opt = nlopt.opt(nlopt.AUGLAG, initial_guess.size)
+
+		# define secondary solver
+
+		local_opt = nlopt.opt(nlopt.LD_LBFGS, initial_guess.size)
+		local_opt.set_xtol_rel(1e-4)
+		local_opt.set_ftol_rel(1e-4)
+		opt.set_local_optimizer(local_opt)
+
+		# NLopt cost function
+
+		def nlopt_cost(x, grad):
+			params = jnp.asarray(x)
+
+			val, gradient = cost_vg_jit(params, args, numPoints)
+
+			# calculate gradient
+
+			if grad.size > 0:
+				grad[:] = np.asarray(gradient, dtype = np.float64).flatten()
+
+			return float(val)
+
+		# NLopt constraint function
+
+		def nlopt_constraints(result, x, grad):
+			params = jnp.asarray(x)
+			
+			# get constraints
+
+			val = cons_jit(params, args, numPoints, ipProx, ipDist)
+			
+			# invert constraints NLopt (c(x) <= 0)
+
+			result[:] = np.asarray(-val, dtype = np.float64)
+			
+			if grad.size > 0:
+				
+				# calculate and invert jacobian NLopt (c(x) <= 0)
+				
+				jac = jac_jit(params, args, numPoints, ipProx, ipDist)
+
+				grad[:] = np.asarray(-jac, dtype = np.float64)
+
+		# define bounds
+
+		lb = np.zeros(initial_guess.size, dtype = np.float64) + np.float64(-maxDist)
+		ub = np.zeros(initial_guess.size, dtype = np.float64) + np.float64(maxDist)
+		opt.set_lower_bounds(lb)
+		opt.set_upper_bounds(ub)
+
+		# set objective function
+
+		opt.set_min_objective(nlopt_cost)
 		
-	relRotMats = [ligRotMat @ rotMat for ligRotMat in ligTransforms]
+		# set constraints function 
+
+		opt.add_inequality_mconstraint(nlopt_constraints, np.zeros(n_constraints, dtype = np.float64) + 1e-5)
+		
+		# set solver settings
+
+		opt.set_maxeval(int(maxIter))
+		opt.set_xtol_rel(1e-5)
+		opt.set_ftol_rel(1e-5)
+
+		try:
+			opt_x = opt.optimize(initial_guess.astype(np.float64))
+			status = opt.last_optimize_result()
+			success = (1 <= status <= 4)
+		except Exception:
+			opt_x = np.copy(initial_guess).astype(np.float64)
+			status = -1
+			success = False
+			
+		nit = opt.get_numevals()
+		
+		# get output class similar to SciPy results
+
+		class res:
+			def __init__(self, x, success, status, nit):
+				self.x = x
+				self.success = success
+				self.status = status
+				self.nit = nit
+		
+		return res(opt_x, success, status, nit)
+
+	# calculate length across all ligaments
 
 	for index, ligRotMat in enumerate(ligTransforms):
 
-		# minimise ligament length through optimiser
+		# precompute X‑column transform contributions
 
-		res = ligLengthOptMin(initial_guess, ligArrCopies[index], ipProx, ipDist, relRotMats[index], maxOffset, numPoints, bounds, maxIter)
+		xProx = xCoords[1:-1, None] * relRotMats[index,0,0,0:3] + relRotMats[index,0,3,0:3] 
+		xDist = xCoords[1:-1, None] * relRotMats[index,1,0,0:3] + relRotMats[index,1,3,0:3] 
 
-		# correct relative ligament length by linear distance between origin and insertion to get actual ligament length
+		args = (
+			jnp.asarray(relRotMats[index]), 
+			maxOffset, 
+			jnp.asarray(xProx), 
+			jnp.asarray(xDist), 
+			ligArr, 
+			consArr
+		)
 
-		ligLengths[index] = res.fun * offset[index] if res.success else -offset[index]
+		# optimisation using NLopt and get results: res.x = ligament point coordinates, res.success optimisation exit status
+
+		res = solve(initial_guess, args, numPoints, SDF[0], SDF[1])
+
+		# extract output
+
+		ligArrCopy = ligArr.at[1:-1,1:3].set(res.x.reshape(numPoints,2)) 
+		diff = (ligArrCopy[1:] - ligArrCopy[:-1])[:,0:3]
+
+		# calculate ligament length from points and correct relative length by linear distance between origin and insertion to get actual ligament length
+
+		ligLengths[index] = np.sqrt(np.einsum('ij,ij->i', diff, diff)).sum() * offset[index] if res.success else -offset[index]
 
 		# check if path points are to be calculate
 
 		if keyPathPoints:
-
-			# get world position of ligament points
-
-			ligArrCopies[index,:,1:3] = res.x.reshape(numPoints, 2) # extract y and z coordinates from optimiser results
-			ligPoints[index] = (ligArrCopies[index] @ ligRotMat)[:,0:3] # global coordinates of ligament points
+			ligPoints[index] = (ligArrCopy @ ligRotMat)[:,0:3]
 
 		# gather results
 
@@ -387,137 +616,5 @@ def ligCalc(initial_guess, ligArr, ipProx, ipDist, rotMat, ligTransforms, offset
 	return ligLengths, ligPoints, results
 
 
-# ========== ligament length optimiser function ==========
-
-def ligLengthOptMin(initial_guess, ligArr, ipProx, ipDist, rotMat, maxOffset, numPoints, bounds, maxIter):
-
-	# Input variables:
-	#   initial_guess = initual guess condition for optimiser
-	#   ipProx = proximal signed distance field in form of scipy.interpolate.RegularGridInterpolator
-	#   ipDist = distal signed distance field in form of scipy.interpolate.RegularGridInterpolator
-	#   rotMat = array with the transformation matrices of the joint and its parent
-	#   maxOffset = squared maximum mediolateral offset for path constraint function
-	#   numPoints = number of ligament points
-	#   bounds = bounds for optimisation
-	#	maxIter = Integer value specifying the maximum number of iterations for the SLSQP optimiser
-	# ======================================== #
-
-	# precompute X‑column transform contributions
-
-	xCoords = ligArr[:,0]
-	xProx = xCoords[1:-1, None] * rotMat[0][0,0:3] + rotMat[0][3,0:3] # skip first and last ligament coords (i.e., origin and insertion)
-	xDist = xCoords[1:-1, None] * rotMat[1][0,0:3] + rotMat[1][3,0:3] # skip first and last ligament coords (i.e., origin and insertion)
-
-	# create tuple for arguments passed to both constraints and cost functions
-
-	arguments = (ipProx, ipDist, rotMat, maxOffset, numPoints, xProx, xDist, np.empty((numPoints - 2) * 2), ligArr[:,0:3])
-
-	# set constraints functions
-
-	cons = ({'type': 'ineq',            # set type to inequality, which means that it is to be non-negative
-			 'fun': sigDist_cons_fun,   # set constraint function
-			 'args': arguments},        # set arguments
-			{'type': 'ineq',            # set type to inequality, which means that it is to be non-negative
-			 'fun': path_cons_fun,      # set constraint function
-			 'args': arguments})        # set arguments
-
-	# set options
-
-	options = {"maxiter": maxIter} # if it doesn't solve within 50 iterations it usually won't solve
-
-	# optimization using SLSQP and get results: res.x = ligament point coordinates, res.fun = relative ligament length
-
-	return sp.optimize.minimize(cost_fun, initial_guess, args = arguments, bounds = bounds, method = 'SLSQP', constraints = cons, options = options)
-
-
-# ========== signed distance field constraint function ==========
-
-def sigDist_cons_fun(params, ipProx, ipDist, rotMat, maxOffset, numPoints, xProx, xDist, consArr, costArr): # ligament points cannot impinge bones
-
-	# Input variables:
-	#   params = array of Y and Z coordinates of ligament points (i.e., params = [(y_0, z_0),(y_1, z_1), ... ,(y_n-1, z_n-1)]). They are, however, flattened into a single array, i.e., [y0, z0, y1, z1, y2, z2, ... , y_n-1, z_n-1], and therefore need to be extracted.
-	#   ipProx = proximal signed distance field in form of scipy.interpolate.RegularGridInterpolator
-	#   ipDist = distal signed distance field in form of scipy.interpolate.RegularGridInterpolator
-	#   rotMat = array with the transformation matrices of the joint and its parent
-	#   maxOffset = squared maximum mediolateral offset for path constraint function. Passed through args, not part of this constraint function
-	#   numPoints = number of ligament points
-	#   xProx = precomputed X‑column transform contributions in proximal rotation frame
-	#   xDist = precomputed X‑column transform contributions in distal rotation frame
-	#   consArr = preallocated constraint array
-	#   costArr = preallocated cost array. Passed through args, not part of constraint function
-	# ======================================== #
-
-	# extract y and z coordinates for matrix multiplications
-
-	yz = params.reshape(numPoints, 2)[1:-1] # skip first and last ligament coords (i.e., origin and insertion), y = params[0::2], z = params[1::2]
-
-	# get relative coordinates
-
-	relPosProx = xProx + yz @ rotMat[0][1:3,0:3] # get points in proximal cubic grid coordinates
-	relPosDist = xDist + yz @ rotMat[1][1:3,0:3] # get points in distal cubic grid coordinates
-
-	# get signed distances
-
-	n = numPoints - 2
-	consArr[:n] = ipProx(relPosProx)
-	consArr[n:] = ipDist(relPosDist)
-
-	return consArr # if any of the ligament points are inside a mesh they will be negative and thus violate the constraint
-
-
-# ========== path constraint function ==========
-
-def path_cons_fun(params, ipProx, ipDist, rotMat, maxOffset, numPoints, xProx, xDist, consArr, costArr): # smoothness constraint
-
-	# Input variables:
-	#   params = array of Y and Z coordinates of ligament points (i.e., params = [(y_0, z_0),(y_1, z_1), ... ,(y_n-1, z_n-1)]). They are, however, flattened into a single array, i.e., [y0, z0, y1, z1, y2, z2, ... , y_n-1, z_n-1], and therefore need to be extracted.
-	#   ipProx = proximal signed distance field in form of scipy.interpolate.RegularGridInterpolator. Passed through args, not part of this constraint function
-	#   ipDist = distal signed distance field in form of scipy.interpolate.RegularGridInterpolator. Passed through args, not part of this constraint function
-	#   rotMat = array with the transformation matrices of the joint and its parent. Passed through args, not part of this constraint function
-	#   maxOffset = squared maximum mediolateral offset for path constraint function
-	#   numPoints = number of ligament points
-	#   xProx = precomputed X‑column transform contributions in proximal rotation frame. Passed through args, not part of this constraint function
-	#   xDist = precomputed X‑column transform contributions in distal rotation frame. Passed through args, not part of this constraint function
-	#   consArr = preallocated constraint array. Passed through args, not part of this constraint function
-	#   costArr = preallocated cost array. Passed through args, not part of this constraint function
-	# ======================================== #
-
-	# view params as (numPoints,2) without copy
-
-	yz = params.reshape(numPoints, 2) # y = params[0::2], z = params[1::2]
-
-	# calculate mediolatral offset between subsequent points
-
-	diff = yz[1:] - yz[:-1]
-
-	return maxOffset - (diff ** 2).sum(axis = 1) # squared mediolateral offset can be maximally 3 times the squared distance between path segment along X-axis (i.e., arctan(offset/dist) ≤ 60° as tan(60°) = sqrt(3))
-
-
-# ========== cost function for optimisation ==========
-
-def cost_fun(params, ipProx, ipDist, rotMat, maxOffset, numPoints, xProx, xDist, consArr, costArr): # minimise path length
-
-	# Input variables:
-	#   params = array of Y and Z coordinates of ligament points (i.e., params = [(y_0, z_0),(y_1, z_1), ... ,(y_n-1, z_n-1)]). They are, however, flattened into a single array, i.e., [y0, z0, y1, z1, y2, z2, ... , y_n-1, z_n-1], and therefore need to be extracted.
-	#   ipProx = proximal signed distance field in form of scipy.interpolate.RegularGridInterpolator. Passed through args, not part of cost function
-	#   ipDist = distal signed distance field in form of scipy.interpolate.RegularGridInterpolator. Passed through args, not part of cost function
-	#   rotMat = array with the transformation matrices of the joint and its parent. Passed through args, not part of cost function
-	#   maxOffset = maximum mediolateral offset for path constraint function. Passed through args, not part of cost function
-	#   numPoints = number of ligament points
-	#   xProx = precomputed X‑column transform contributions in proximal rotation frame. Passed through args, not part of cost function
-	#   xDist = precomputed X‑column transform contributions in distal rotation frame. Passed through args, not part of cost function
-	#   consArr = preallocated constraint array. Passed through args, not part of cost function
-	#   costArr = preallocated cost array
-	# ======================================== #
-
-	# construct new array for cost function
-
-	costArr[:,1:3] = params.reshape(numPoints, 2) # y = params[0::2], z = params[1::2]
-
-	# difference between consecutive xyz points
-
-	diff = costArr[1:] - costArr[:-1]
-
-	return np.sqrt((diff ** 2).sum(axis = 1)).sum() # length of ligament from origin to insertion
 
 
