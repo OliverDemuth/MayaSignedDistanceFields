@@ -364,27 +364,25 @@ cmds.progressWindow(title = 'Checking for mesh intersections...',
 			isInterruptable = True,
 			max = frames)
 
-# set counter for viable poses
-
-counter = 0
-
 # calculate signed distances and key them
+
+viable = np.zeros(frames)
 
 for frame in range(frames):
 	
 	signDist = eval_SDF(SDF, (vtxArr @ localMat[frame,:,:])[:,0:3])
 
-	# key viable attribute at joint
+	# check if viable
 
-	if signDist[signDist != -1].min() > 0:
-		viable_curve.addKey(om.MTime(frames), 1)
-		counter += 1
-	else:
-		viable_curve.addKey(om.MTime(frame), 0)
+	if signDist[signDist != -1].min() > 0: viable[frame] = 1
 
 	# log progress
 
 	cmds.progressWindow(edit = True, progress = frame + 1, status = 'Processing frame {0} of {1} frames'.format(frame + 1, frames))
+
+# add keys to curve
+
+viable_curve.addKeys(om.MTimeArray(range(1, frames + 1)), om.MDoubleArray(viable))
 
 # shut down progress bar
 
@@ -393,9 +391,9 @@ cmds.progressWindow(edit = True, endProgress = True)
 end = time.time()
 
 if cmds.progressWindow(query = True, isCancelled = True):
-	print('# Abort: Mesh intersection check cancelled after {0:.3f} seconds. Total {1} frames tested and keyed {2} viable frames'.format(end - part2,i + 1, counter))
+	print('# Abort: Mesh intersection check cancelled after {0:.3f} seconds. Total {1} frames tested and keyed {2} viable frames'.format(end - part2, frame + 1, int(sum(viable))))
 else:
-	print('# Result: Mesh intersection check completed in {0:.3f} seconds! Successfully tested {1} frames and keyed {2} viable frames.'.format(end - part2, frames, counter))
+	print('# Result: Mesh intersection check completed in {0:.3f} seconds! Successfully tested {1} frames and keyed {2} viable frames.'.format(end - part2, frames, int(sum(viable))))
 
 cmds.progressWindow(edit = True, endProgress = True)
 
