@@ -9,7 +9,7 @@ Substantial performance boost in the ROM mapper and the ligament optimisations d
 1. Automatic vectorisation and differentiation through JAX
 2. Just in time (JIT) compilation of SDF evaluation and cost and constraint functions
 3. Agressive caching of precomputed values wherever possible to reduce redundant calculations (ROM simulations)
-4. Fast optimisation through NLopt with AUGLAG and LD-LBFGS
+4. Fast optimisation through NLopt with AUGLAG and L-BFGS
 5. SDF conversion to jax.scipy.interpolate.RegularGridInterpolator() class with linear interpolation (resulting in negligible accuracy loss)
 6. Fixed critical bug where non smoothed meshes may have resulted in inaccurate SDF representations
 
